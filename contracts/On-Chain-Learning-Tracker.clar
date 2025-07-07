@@ -10,6 +10,11 @@
 (define-constant err-assessment-not-found (err u108))
 (define-constant err-already-completed (err u109))
 
+
+(define-constant err-streak-not-found (err u110))
+(define-constant blocks-per-day u144)
+(define-constant max-streak-multiplier u5)
+
 (define-non-fungible-token course-certificate uint)
 (define-fungible-token learning-points)
 
@@ -300,5 +305,87 @@
       (merge enrollment { progress: progress })
     )
     (ok true)
+  )
+)
+
+
+(define-map learning-streaks
+  principal
+  {
+    current-streak: uint,
+    longest-streak: uint,
+    last-activity-block: uint,
+    streak-multiplier: uint,
+    total-streak-rewards: uint
+  }
+)
+
+(define-read-only (get-learning-streak (student principal))
+  (map-get? learning-streaks student)
+)
+
+(define-read-only (calculate-streak-multiplier (streak uint))
+  (if (<= streak u7)
+    u1
+    (if (<= streak u14)
+      u2
+      (if (<= streak u30)
+        u3
+        (if (<= streak u60)
+          u4
+          max-streak-multiplier
+        )
+      )
+    )
+  )
+)
+
+(define-private (update-learning-streak (student principal))
+  (let ((existing-streak (map-get? learning-streaks student))
+        (current-block stacks-block-height))
+    (match existing-streak
+      some-streak 
+        (let ((last-block (get last-activity-block some-streak))
+              (current-streak (get current-streak some-streak))
+              (longest-streak (get longest-streak some-streak))
+              (blocks-since-last (- current-block last-block)))
+          (if (<= blocks-since-last blocks-per-day)
+            (let ((new-streak (+ current-streak u1))
+                  (new-longest (if (> (+ current-streak u1) longest-streak) (+ current-streak u1) longest-streak))
+                  (multiplier (calculate-streak-multiplier new-streak)))
+              (map-set learning-streaks student
+                {
+                  current-streak: new-streak,
+                  longest-streak: new-longest,
+                  last-activity-block: current-block,
+                  streak-multiplier: multiplier,
+                  total-streak-rewards: (get total-streak-rewards some-streak)
+                }))
+            (map-set learning-streaks student
+              {
+                current-streak: u1,
+                longest-streak: longest-streak,
+                last-activity-block: current-block,
+                streak-multiplier: u1,
+                total-streak-rewards: (get total-streak-rewards some-streak)
+              })))
+      (map-set learning-streaks student
+        {
+          current-streak: u1,
+          longest-streak: u1,
+          last-activity-block: current-block,
+          streak-multiplier: u1,
+          total-streak-rewards: u0
+        }))
+  )
+)
+
+(define-public (claim-streak-bonus)
+  (let ((streak-data (unwrap! (map-get? learning-streaks tx-sender) err-streak-not-found))
+        (bonus-points (* (get streak-multiplier streak-data) u10)))
+    (try! (ft-mint? learning-points bonus-points tx-sender))
+    (map-set learning-streaks tx-sender
+      (merge streak-data { total-streak-rewards: (+ (get total-streak-rewards streak-data) bonus-points) }))
+    (ok bonus-points)
   )
 )
