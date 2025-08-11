@@ -10,6 +10,13 @@
 (define-constant err-assessment-not-found (err u108))
 (define-constant err-already-completed (err u109))
 
+(define-constant err-review-not-found (err u111))
+(define-constant err-cannot-review-self (err u112))
+(define-constant err-already-reviewed (err u113))
+(define-constant err-insufficient-reviewers (err u114))
+(define-constant min-reviews-required u3)
+(define-constant reviewer-reward-points u5)
+
 
 (define-constant err-streak-not-found (err u110))
 (define-constant blocks-per-day u144)
@@ -387,5 +394,127 @@
     (map-set learning-streaks tx-sender
       (merge streak-data { total-streak-rewards: (+ (get total-streak-rewards streak-data) bonus-points) }))
     (ok bonus-points)
+  )
+)
+
+
+(define-map peer-reviews
+  { course-id: uint, student: principal, reviewer: principal }
+  {
+    score: uint,
+    feedback: (string-ascii 200),
+    submitted-at: uint,
+    is-validated: bool
+  }
+)
+
+(define-map review-summary
+  { course-id: uint, student: principal }
+  {
+    total-reviews: uint,
+    average-score: uint,
+    consensus-reached: bool,
+    final-validation: bool
+  }
+)
+
+(define-map reviewer-reputation
+  principal
+  {
+    total-reviews: uint,
+    accuracy-score: uint,
+    reputation-points: uint,
+    trusted-reviewer: bool
+  }
+)
+
+(define-read-only (get-peer-review (course-id uint) (student principal) (reviewer principal))
+  (map-get? peer-reviews { course-id: course-id, student: student, reviewer: reviewer })
+)
+
+(define-read-only (get-review-summary (course-id uint) (student principal))
+  (map-get? review-summary { course-id: course-id, student: student })
+)
+
+(define-read-only (get-reviewer-reputation (reviewer principal))
+  (map-get? reviewer-reputation reviewer)
+)
+
+(define-public (submit-peer-review 
+  (course-id uint)
+  (student principal)
+  (score uint)
+  (feedback (string-ascii 200)))
+  (let ((course (unwrap! (map-get? courses course-id) err-not-found))
+        (reviewer-enrollment (unwrap! (map-get? course-enrollments { course-id: course-id, student: tx-sender }) err-not-enrolled))
+        (student-enrollment (unwrap! (map-get? course-enrollments { course-id: course-id, student: student }) err-not-enrolled)))
+    (asserts! (not (is-eq tx-sender student)) err-cannot-review-self)
+    (asserts! (get is-completed reviewer-enrollment) err-not-enrolled)
+    (asserts! (get is-completed student-enrollment) err-not-enrolled)
+    (asserts! (<= score u100) err-invalid-input)
+    (asserts! (is-none (map-get? peer-reviews { course-id: course-id, student: student, reviewer: tx-sender })) err-already-reviewed)
+    (begin
+      (map-set peer-reviews 
+        { course-id: course-id, student: student, reviewer: tx-sender }
+        {
+          score: score,
+          feedback: feedback,
+          submitted-at: stacks-block-height,
+          is-validated: false
+        })
+      (unwrap-panic (update-review-summary course-id student))
+      (unwrap-panic (update-reviewer-reputation tx-sender))
+      (try! (ft-mint? learning-points reviewer-reward-points tx-sender))
+      (ok true)
+    )
+  )
+)
+
+(define-private (update-review-summary (course-id uint) (student principal))
+  (let ((existing-summary (map-get? review-summary { course-id: course-id, student: student })))
+    (match existing-summary
+      some-summary 
+        (let ((new-total (+ (get total-reviews some-summary) u1)))
+          (map-set review-summary { course-id: course-id, student: student }
+            (merge some-summary { 
+              total-reviews: new-total,
+              consensus-reached: (>= new-total min-reviews-required)
+            }))
+          (ok true))
+      (begin
+        (map-set review-summary { course-id: course-id, student: student }
+          {
+            total-reviews: u1,
+            average-score: u0,
+            consensus-reached: false,
+            final-validation: false
+          })
+        (ok true))
+    )
+  )
+)
+
+(define-private (update-reviewer-reputation (reviewer principal))
+  (let ((existing-rep (map-get? reviewer-reputation reviewer)))
+    (match existing-rep
+      some-rep 
+        (let ((new-total (+ (get total-reviews some-rep) u1)))
+          (map-set reviewer-reputation reviewer
+            (merge some-rep { 
+              total-reviews: new-total,
+              reputation-points: (+ (get reputation-points some-rep) u1),
+              trusted-reviewer: (>= new-total u10)
+            }))
+          (ok true))
+      (begin
+        (map-set reviewer-reputation reviewer
+          {
+            total-reviews: u1,
+            accuracy-score: u100,
+            reputation-points: u1,
+            trusted-reviewer: false
+          })
+        (ok true))
+    )
   )
 )
