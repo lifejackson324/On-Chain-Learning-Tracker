@@ -22,6 +22,13 @@
 (define-constant blocks-per-day u144)
 (define-constant max-streak-multiplier u5)
 
+(define-constant err-goal-not-found (err u120))
+(define-constant err-goal-already-completed (err u121))
+(define-constant err-milestone-already-claimed (err u122))
+(define-constant milestone-reward-base u20)
+
+(define-data-var next-goal-id uint u1)
+
 (define-non-fungible-token course-certificate uint)
 (define-fungible-token learning-points)
 
@@ -516,5 +523,193 @@
           })
         (ok true))
     )
+  )
+)
+
+(define-map learning-goals
+  uint
+  {
+    student: principal,
+    title: (string-ascii 100),
+    description: (string-ascii 300),
+    target-courses: uint,
+    target-points: uint,
+    milestone-count: uint,
+    created-at: uint,
+    deadline-blocks: uint,
+    is-active: bool,
+    is-completed: bool
+  }
+)
+
+(define-map goal-progress
+  uint
+  {
+    courses-completed: uint,
+    points-earned: uint,
+    milestones-claimed: uint,
+    last-update: uint,
+    completion-percentage: uint
+  }
+)
+
+(define-map student-goals
+  principal
+  {
+    active-goals: uint,
+    completed-goals: uint,
+    total-milestone-rewards: uint,
+    goal-success-rate: uint
+  }
+)
+
+(define-read-only (get-learning-goal (goal-id uint))
+  (map-get? learning-goals goal-id)
+)
+
+(define-read-only (get-goal-progress (goal-id uint))
+  (map-get? goal-progress goal-id)
+)
+
+(define-read-only (get-student-goals (student principal))
+  (map-get? student-goals student)
+)
+
+(define-public (create-learning-goal
+  (title (string-ascii 100))
+  (description (string-ascii 300))
+  (target-courses uint)
+  (target-points uint)
+  (milestone-count uint)
+  (deadline-blocks uint))
+  (let ((goal-id (var-get next-goal-id)))
+    (asserts! (> (len title) u0) err-invalid-input)
+    (asserts! (> target-courses u0) err-invalid-input)
+    (asserts! (> target-points u0) err-invalid-input)
+    (asserts! (and (> milestone-count u0) (<= milestone-count u10)) err-invalid-input)
+    (asserts! (> deadline-blocks stacks-block-height) err-invalid-input)
+    (map-set learning-goals goal-id
+      {
+        student: tx-sender,
+        title: title,
+        description: description,
+        target-courses: target-courses,
+        target-points: target-points,
+        milestone-count: milestone-count,
+        created-at: stacks-block-height,
+        deadline-blocks: deadline-blocks,
+        is-active: true,
+        is-completed: false
+      }
+    )
+    (map-set goal-progress goal-id
+      {
+        courses-completed: u0,
+        points-earned: u0,
+        milestones-claimed: u0,
+        last-update: stacks-block-height,
+        completion-percentage: u0
+      }
+    )
+    (var-set next-goal-id (+ goal-id u1))
+    (update-student-goal-stats tx-sender true)
+    (ok goal-id)
+  )
+)
+
+(define-public (update-goal-progress (goal-id uint))
+  (let ((goal (unwrap! (map-get? learning-goals goal-id) err-goal-not-found))
+        (current-progress (unwrap! (map-get? goal-progress goal-id) err-goal-not-found))
+        (student-profile (unwrap! (map-get? student-profiles (get student goal)) err-not-found)))
+    (asserts! (is-eq tx-sender (get student goal)) err-unauthorized)
+    (asserts! (get is-active goal) err-goal-not-found)
+    (asserts! (not (get is-completed goal)) err-goal-already-completed)
+    (let ((current-courses (get total-courses student-profile))
+          (current-points (get total-points student-profile))
+          (course-percentage (/ (* current-courses u100) (get target-courses goal)))
+          (points-percentage (/ (* current-points u100) (get target-points goal)))
+          (completion-percentage (/ (+ course-percentage points-percentage) u2)))
+      (map-set goal-progress goal-id
+        (merge current-progress {
+          courses-completed: current-courses,
+          points-earned: current-points,
+          last-update: stacks-block-height,
+          completion-percentage: completion-percentage
+        })
+      )
+      (begin
+        (if (and (>= current-courses (get target-courses goal))
+                 (>= current-points (get target-points goal)))
+          (unwrap-panic (complete-learning-goal goal-id))
+          true
+        )
+        (ok completion-percentage)
+      )
+    )
+  )
+)
+
+(define-public (claim-milestone-reward (goal-id uint) (milestone-number uint))
+  (let ((goal (unwrap! (map-get? learning-goals goal-id) err-goal-not-found))
+        (progress (unwrap! (map-get? goal-progress goal-id) err-goal-not-found)))
+    (asserts! (is-eq tx-sender (get student goal)) err-unauthorized)
+    (asserts! (get is-active goal) err-goal-not-found)
+    (asserts! (<= milestone-number (get milestone-count goal)) err-invalid-input)
+    (asserts! (< (get milestones-claimed progress) milestone-number) err-milestone-already-claimed)
+    (let ((required-percentage (/ (* milestone-number u100) (get milestone-count goal))))
+      (asserts! (>= (get completion-percentage progress) required-percentage) err-invalid-input)
+      (let ((reward-amount (* milestone-reward-base milestone-number)))
+        (try! (ft-mint? learning-points reward-amount tx-sender))
+        (map-set goal-progress goal-id
+          (merge progress { milestones-claimed: milestone-number })
+        )
+        (update-milestone-rewards tx-sender reward-amount)
+        (ok reward-amount)
+      )
+    )
+  )
+)
+
+(define-private (complete-learning-goal (goal-id uint))
+  (let ((goal (unwrap! (map-get? learning-goals goal-id) err-goal-not-found))
+        (completion-bonus (* milestone-reward-base u5)))
+    (map-set learning-goals goal-id
+      (merge goal { is-completed: true, is-active: false })
+    )
+    (try! (ft-mint? learning-points completion-bonus tx-sender))
+    (update-student-goal-stats (get student goal) false)
+    (ok true)
+  )
+)
+
+(define-private (update-student-goal-stats (student principal) (is-new-goal bool))
+  (let ((existing-stats (map-get? student-goals student)))
+    (match existing-stats
+      some-stats (map-set student-goals student
+                   (merge some-stats {
+                     active-goals: (if is-new-goal 
+                                    (+ (get active-goals some-stats) u1)
+                                    (- (get active-goals some-stats) u1)),
+                     completed-goals: (if is-new-goal
+                                       (get completed-goals some-stats)
+                                       (+ (get completed-goals some-stats) u1))
+                   }))
+      (map-set student-goals student
+        {
+          active-goals: (if is-new-goal u1 u0),
+          completed-goals: (if is-new-goal u0 u1),
+          total-milestone-rewards: u0,
+          goal-success-rate: u100
+        })
+    )
+  )
+)
+
+(define-private (update-milestone-rewards (student principal) (reward-amount uint))
+  (let ((existing-stats (unwrap! (map-get? student-goals student) false)))
+    (map-set student-goals student
+      (merge existing-stats { 
+        total-milestone-rewards: (+ (get total-milestone-rewards existing-stats) reward-amount) 
+      }))
   )
 )
