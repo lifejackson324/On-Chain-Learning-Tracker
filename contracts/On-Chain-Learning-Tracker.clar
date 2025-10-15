@@ -27,6 +27,14 @@
 (define-constant err-milestone-already-claimed (err u122))
 (define-constant milestone-reward-base u20)
 
+(define-constant err-domain-not-found (err u130))
+(define-constant err-insufficient-skill-points (err u131))
+(define-constant err-badge-already-claimed (err u132))
+(define-constant bronze-threshold u50)
+(define-constant silver-threshold u150)
+(define-constant gold-threshold u300)
+(define-constant badge-claim-bonus u25)
+
 (define-data-var next-goal-id uint u1)
 
 (define-non-fungible-token course-certificate uint)
@@ -711,5 +719,187 @@
       (merge existing-stats { 
         total-milestone-rewards: (+ (get total-milestone-rewards existing-stats) reward-amount) 
       }))
+  )
+)
+
+
+(define-map skill-domains
+  (string-ascii 50)
+  {
+    name: (string-ascii 50),
+    description: (string-ascii 200),
+    total-badges-issued: uint,
+    active-learners: uint,
+    created-at: uint
+  }
+)
+
+(define-map student-skill-points
+  { domain: (string-ascii 50), student: principal }
+  {
+    points: uint,
+    courses-completed: uint,
+    highest-badge-tier: uint,
+    last-activity: uint
+  }
+)
+
+(define-map skill-badges
+  { domain: (string-ascii 50), student: principal, tier: uint }
+  {
+    earned-at: uint,
+    points-at-earn: uint,
+    badge-number: uint,
+    is-active: bool
+  }
+)
+
+(define-map domain-stats
+  (string-ascii 50)
+  {
+    bronze-badges: uint,
+    silver-badges: uint,
+    gold-badges: uint,
+    total-points-awarded: uint
+  }
+)
+
+(define-read-only (get-student-skill-points (domain (string-ascii 50)) (student principal))
+  (map-get? student-skill-points { domain: domain, student: student })
+)
+
+(define-read-only (get-skill-badge (domain (string-ascii 50)) (student principal) (tier uint))
+  (map-get? skill-badges { domain: domain, student: student, tier: tier })
+)
+
+(define-read-only (get-domain-stats (domain (string-ascii 50)))
+  (map-get? domain-stats domain)
+)
+
+(define-read-only (get-skill-domain (domain (string-ascii 50)))
+  (map-get? skill-domains domain)
+)
+
+(define-public (register-skill-domain 
+  (domain (string-ascii 50))
+  (name (string-ascii 50))
+  (description (string-ascii 200)))
+  (begin
+    (asserts! (> (len domain) u0) err-invalid-input)
+    (asserts! (> (len name) u0) err-invalid-input)
+    (map-set skill-domains domain
+      {
+        name: name,
+        description: description,
+        total-badges-issued: u0,
+        active-learners: u0,
+        created-at: stacks-block-height
+      }
+    )
+    (map-set domain-stats domain
+      {
+        bronze-badges: u0,
+        silver-badges: u0,
+        gold-badges: u0,
+        total-points-awarded: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (award-skill-points 
+  (domain (string-ascii 50))
+  (student principal)
+  (points uint))
+  (let ((domain-data (unwrap! (map-get? skill-domains domain) err-domain-not-found))
+        (existing-points (map-get? student-skill-points { domain: domain, student: student })))
+    (asserts! (> points u0) err-invalid-input)
+    (match existing-points
+      some-points 
+        (map-set student-skill-points { domain: domain, student: student }
+          {
+            points: (+ (get points some-points) points),
+            courses-completed: (+ (get courses-completed some-points) u1),
+            highest-badge-tier: (get highest-badge-tier some-points),
+            last-activity: stacks-block-height
+          })
+      (map-set student-skill-points { domain: domain, student: student }
+        {
+          points: points,
+          courses-completed: u1,
+          highest-badge-tier: u0,
+          last-activity: stacks-block-height
+        })
+    )
+    (update-domain-total-points domain points)
+    (ok true)
+  )
+)
+
+(define-public (claim-skill-badge (domain (string-ascii 50)) (tier uint))
+  (let ((student-points (unwrap! (map-get? student-skill-points { domain: domain, student: tx-sender }) err-domain-not-found))
+        (domain-data (unwrap! (map-get? skill-domains domain) err-domain-not-found))
+        (existing-badge (map-get? skill-badges { domain: domain, student: tx-sender, tier: tier })))
+    (asserts! (is-none existing-badge) err-badge-already-claimed)
+    (asserts! (< (get highest-badge-tier student-points) tier) err-badge-already-claimed)
+    (asserts! (>= (get points student-points) (get-tier-threshold tier)) err-insufficient-skill-points)
+    (let ((badge-count (+ (get total-badges-issued domain-data) u1)))
+      (map-set skill-badges { domain: domain, student: tx-sender, tier: tier }
+        {
+          earned-at: stacks-block-height,
+          points-at-earn: (get points student-points),
+          badge-number: badge-count,
+          is-active: true
+        }
+      )
+      (map-set student-skill-points { domain: domain, student: tx-sender }
+        (merge student-points { highest-badge-tier: tier })
+      )
+      (map-set skill-domains domain
+        (merge domain-data { total-badges-issued: badge-count })
+      )
+      (update-tier-badge-count domain tier)
+      (try! (ft-mint? learning-points badge-claim-bonus tx-sender))
+      (ok tier)
+    )
+  )
+)
+
+(define-read-only (get-tier-threshold (tier uint))
+  (if (is-eq tier u1)
+    bronze-threshold
+    (if (is-eq tier u2)
+      silver-threshold
+      (if (is-eq tier u3)
+        gold-threshold
+        u0
+      )
+    )
+  )
+)
+
+(define-private (update-domain-total-points (domain (string-ascii 50)) (points uint))
+  (let ((stats (unwrap! (map-get? domain-stats domain) false)))
+    (map-set domain-stats domain
+      (merge stats { total-points-awarded: (+ (get total-points-awarded stats) points) }))
+  )
+)
+
+(define-private (update-tier-badge-count (domain (string-ascii 50)) (tier uint))
+  (let ((stats (unwrap! (map-get? domain-stats domain) false)))
+    (if (is-eq tier u1)
+      (map-set domain-stats domain
+        (merge stats { bronze-badges: (+ (get bronze-badges stats) u1) }))
+      (if (is-eq tier u2)
+        (map-set domain-stats domain
+          (merge stats { silver-badges: (+ (get silver-badges stats) u1) }))
+        (if (is-eq tier u3)
+          (map-set domain-stats domain
+            (merge stats { gold-badges: (+ (get gold-badges stats) u1) }))
+          false
+        )
+      )
+    )
   )
 )
