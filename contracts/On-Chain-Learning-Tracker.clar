@@ -35,6 +35,12 @@
 (define-constant gold-threshold u300)
 (define-constant badge-claim-bonus u25)
 
+(define-constant referrer-reward-percentage u20)
+(define-constant max-referrals-per-student u100)
+(define-constant err-max-referrals-reached (err u140))
+(define-constant err-referral-not-found (err u141))
+(define-constant err-self-referral (err u142))
+
 (define-data-var next-goal-id uint u1)
 
 (define-non-fungible-token course-certificate uint)
@@ -901,5 +907,124 @@
         )
       )
     )
+  )
+)
+
+
+(define-map course-referrals
+  { course-id: uint, student: principal }
+  {
+    referrer: principal,
+    enrolled-at: uint,
+    reward-paid: bool,
+    course-completed: bool
+  }
+)
+
+(define-map referrer-stats
+  principal
+  {
+    total-referrals: uint,
+    successful-completions: uint,
+    total-rewards-earned: uint,
+    active-referrals: uint,
+    conversion-rate: uint
+  }
+)
+
+(define-read-only (get-course-referral (course-id uint) (student principal))
+  (map-get? course-referrals { course-id: course-id, student: student })
+)
+
+(define-read-only (get-referrer-stats (referrer principal))
+  (map-get? referrer-stats referrer)
+)
+
+(define-public (enroll-with-referral (course-id uint) (referrer principal))
+  (let ((course (unwrap! (map-get? courses course-id) err-not-found))
+        (existing-enrollment (map-get? course-enrollments { course-id: course-id, student: tx-sender }))
+        (referrer-data (map-get? referrer-stats referrer)))
+    (asserts! (get is-active course) err-course-not-active)
+    (asserts! (is-none existing-enrollment) err-already-enrolled)
+    (asserts! (not (is-eq tx-sender referrer)) err-self-referral)
+    (match referrer-data
+      some-data (asserts! (< (get total-referrals some-data) max-referrals-per-student) err-max-referrals-reached)
+      true
+    )
+    (map-set course-enrollments 
+      { course-id: course-id, student: tx-sender }
+      {
+        enrolled-at: stacks-block-height,
+        completed-at: none,
+        progress: u0,
+        is-completed: false
+      }
+    )
+    (map-set course-referrals
+      { course-id: course-id, student: tx-sender }
+      {
+        referrer: referrer,
+        enrolled-at: stacks-block-height,
+        reward-paid: false,
+        course-completed: false
+      }
+    )
+    (update-student-profile tx-sender)
+    (update-referrer-enrollment-stats referrer)
+    (ok true)
+  )
+)
+
+(define-public (process-referral-reward (course-id uint) (student principal))
+  (let ((referral-data (unwrap! (map-get? course-referrals { course-id: course-id, student: student }) err-referral-not-found))
+        (course (unwrap! (map-get? courses course-id) err-not-found))
+        (enrollment (unwrap! (map-get? course-enrollments { course-id: course-id, student: student }) err-not-enrolled)))
+    (asserts! (get is-completed enrollment) err-not-enrolled)
+    (asserts! (not (get reward-paid referral-data)) err-already-completed)
+    (let ((referrer (get referrer referral-data))
+          (reward-amount (/ (* (get reward-points course) referrer-reward-percentage) u100)))
+      (try! (ft-mint? learning-points reward-amount referrer))
+      (map-set course-referrals { course-id: course-id, student: student }
+        (merge referral-data { reward-paid: true, course-completed: true })
+      )
+      (update-referrer-completion-stats referrer reward-amount)
+      (ok reward-amount)
+    )
+  )
+)
+
+(define-private (update-referrer-enrollment-stats (referrer principal))
+  (let ((existing-stats (map-get? referrer-stats referrer)))
+    (match existing-stats
+      some-stats 
+        (map-set referrer-stats referrer
+          (merge some-stats {
+            total-referrals: (+ (get total-referrals some-stats) u1),
+            active-referrals: (+ (get active-referrals some-stats) u1)
+          }))
+      (map-set referrer-stats referrer
+        {
+          total-referrals: u1,
+          successful-completions: u0,
+          total-rewards-earned: u0,
+          active-referrals: u1,
+          conversion-rate: u0
+        })
+    )
+  )
+)
+
+(define-private (update-referrer-completion-stats (referrer principal) (reward uint))
+  (let ((stats (unwrap! (map-get? referrer-stats referrer) false))
+        (new-completions (+ (get successful-completions stats) u1))
+        (new-rewards (+ (get total-rewards-earned stats) reward))
+        (new-active (- (get active-referrals stats) u1)))
+    (map-set referrer-stats referrer
+      (merge stats {
+        successful-completions: new-completions,
+        total-rewards-earned: new-rewards,
+        active-referrals: new-active,
+        conversion-rate: (/ (* new-completions u100) (get total-referrals stats))
+      }))
   )
 )
